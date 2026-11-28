@@ -1,0 +1,441 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Create project files
+        run: |
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AdBlock"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.adblock"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.adblock"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.appcompat:appcompat:1.7.0")
+          }
+          EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+
+              <application
+                  android:label="AdBlock"
+                  android:theme="@style/Theme.AppCompat.DayNight">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".AdBlockVpnService"
+                      android:exported="false"
+                      android:permission="android.permission.BIND_VPN_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.net.VpnService" />
+                      </intent-filter>
+                  </service>
+
+              </application>
+          </manifest>
+          EOF
+          mkdir -p app/src/main/java/com/example/adblock
+          cat > app/src/main/java/com/example/adblock/MainActivity.kt <<'EOF'
+          package com.example.adblock
+
+          import android.content.Intent
+          import android.net.VpnService
+          import android.os.Bundle
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var button: Button
+
+              private val vpnPermission =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+                      if (result.resultCode == RESULT_OK) startBlocking()
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  button = Button(this)
+                  button.setOnClickListener { toggle() }
+
+                  val root = LinearLayout(this).apply {
+                      gravity = Gravity.CENTER
+                      addView(button)
+                  }
+                  setContentView(root)
+                  refresh()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  refresh()
+              }
+
+              private fun toggle() {
+                  if (AdBlockVpnService.isRunning) {
+                      startService(
+                          Intent(this, AdBlockVpnService::class.java).setAction(AdBlockVpnService.ACTION_STOP)
+                      )
+                      button.postDelayed({ refresh() }, 300)
+                  } else {
+                      val intent = VpnService.prepare(this) // системный диалог разрешения VPN
+                      if (intent == null) startBlocking() else vpnPermission.launch(intent)
+                  }
+              }
+
+              private fun startBlocking() {
+                  startService(
+                      Intent(this, AdBlockVpnService::class.java).setAction(AdBlockVpnService.ACTION_START)
+                  )
+                  button.postDelayed({ refresh() }, 300)
+              }
+
+              private fun refresh() {
+                  button.text = if (AdBlockVpnService.isRunning) "Выключить блокировку" else "Включить блокировку"
+              }
+          }
+          EOF
+          mkdir -p app/src/main/java/com/example/adblock
+          cat > app/src/main/java/com/example/adblock/AdBlockVpnService.kt <<'EOF'
+          package com.example.adblock
+
+          import android.content.Intent
+          import android.net.VpnService
+          import android.os.ParcelFileDescriptor
+          import android.util.Log
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+          import java.io.IOException
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import java.util.concurrent.Executors
+
+          /**
+           * Локальный VPN, который перехватывает только DNS-запросы (10.0.0.1:53).
+           * Домены из blocklist.txt получают ответ NXDOMAIN, остальные пересылаются
+           * на настоящий DNS-сервер.
+           */
+          class AdBlockVpnService : VpnService() {
+
+              companion object {
+                  const val ACTION_START = "com.example.adblock.START"
+                  const val ACTION_STOP = "com.example.adblock.STOP"
+                  @Volatile var isRunning = false
+
+                  private const val TAG = "AdBlockVpn"
+                  private const val VPN_DNS = "10.0.0.1"      // виртуальный DNS внутри туннеля
+                  private const val UPSTREAM_DNS = "1.1.1.1"  // настоящий DNS
+              }
+
+              private var tun: ParcelFileDescriptor? = null
+              private var readerThread: Thread? = null
+              private val pool = Executors.newFixedThreadPool(8)
+              private val blocked = HashSet<String>()
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      stopVpn()
+                      return START_NOT_STICKY
+                  }
+                  startVpn()
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  stopVpn()
+                  super.onDestroy()
+              }
+
+              override fun onRevoke() {
+                  stopVpn()
+                  super.onRevoke()
+              }
+
+              // ---------- запуск / остановка ----------
+
+              private fun startVpn() {
+                  if (isRunning) return
+                  loadBlocklist()
+                  val iface = Builder()
+                      .setSession("AdBlock")
+                      .addAddress("10.0.0.2", 32)
+                      .addDnsServer(VPN_DNS)
+                      .addRoute(VPN_DNS, 32) // в туннель попадает только трафик к нашему DNS
+                      .establish() ?: return
+                  tun = iface
+                  isRunning = true
+                  readerThread = Thread { readLoop(iface) }.also { it.start() }
+              }
+
+              private fun stopVpn() {
+                  isRunning = false
+                  try { tun?.close() } catch (e: IOException) {}
+                  tun = null
+                  readerThread?.interrupt()
+                  readerThread = null
+                  stopSelf()
+              }
+
+              private fun loadBlocklist() {
+                  blocked.clear()
+                  assets.open("blocklist.txt").bufferedReader().useLines { lines ->
+                      lines.map { it.trim().lowercase() }
+                          .filter { it.isNotEmpty() && !it.startsWith("#") }
+                          .map { it.split(Regex("\\s+")).last() } // поддержка формата hosts
+                          .forEach { blocked.add(it) }
+                  }
+                  Log.d(TAG, "Blocklist: ${blocked.size} domains")
+              }
+
+              /** Блокирует домен и все его поддомены. */
+              private fun isBlocked(domain: String): Boolean {
+                  var d = domain
+                  while (true) {
+                      if (d in blocked) return true
+                      val i = d.indexOf('.')
+                      if (i < 0) return false
+                      d = d.substring(i + 1)
+                  }
+              }
+
+              // ---------- чтение пакетов из туннеля ----------
+
+              private fun readLoop(iface: ParcelFileDescriptor) {
+                  val input = FileInputStream(iface.fileDescriptor)
+                  val output = FileOutputStream(iface.fileDescriptor)
+                  val buf = ByteArray(32767)
+                  try {
+                      while (isRunning) {
+                          val n = input.read(buf)
+                          if (n <= 0) continue
+                          val packet = buf.copyOf(n)
+                          pool.execute { handlePacket(packet, output) }
+                      }
+                  } catch (e: IOException) {
+                      Log.d(TAG, "Tunnel closed")
+                  }
+              }
+
+              private fun handlePacket(p: ByteArray, out: FileOutputStream) {
+                  try {
+                      if (p.size < 28 || (p[0].toInt() shr 4) != 4) return // только IPv4
+                      val ihl = (p[0].toInt() and 0x0F) * 4
+                      if (p[9].toInt() != 17) return                        // только UDP
+                      val srcPort = u16(p, ihl)
+                      val dstPort = u16(p, ihl + 2)
+                      if (dstPort != 53) return
+
+                      val totalLen = minOf(p.size, u16(p, 2))
+                      val dns = p.copyOfRange(ihl + 8, totalLen)
+                      val (name, qEnd) = parseQuestion(dns) ?: return
+
+                      val reply: ByteArray = if (isBlocked(name)) {
+                          Log.d(TAG, "BLOCK $name")
+                          nxdomain(dns, qEnd)
+                      } else {
+                          forward(dns) ?: return
+                      }
+
+                      // собираем IPv4 + UDP ответ
+                      val total = 20 + 8 + reply.size
+                      val o = ByteArray(total)
+                      o[0] = 0x45.toByte()
+                      put16(o, 2, total)
+                      put16(o, 6, 0x4000)
+                      o[8] = 64
+                      o[9] = 17
+                      System.arraycopy(p, 16, o, 12, 4) // src = бывший dst
+                      System.arraycopy(p, 12, o, 16, 4) // dst = бывший src
+                      put16(o, 10, checksum(o, 0, 20))
+                      put16(o, 20, dstPort)
+                      put16(o, 22, srcPort)
+                      put16(o, 24, 8 + reply.size)
+                      put16(o, 26, 0) // UDP checksum необязателен для IPv4
+                      System.arraycopy(reply, 0, o, 28, reply.size)
+
+                      synchronized(out) { out.write(o) }
+                  } catch (e: Exception) {
+                      Log.w(TAG, "packet error: $e")
+                  }
+              }
+
+              // ---------- DNS ----------
+
+              /** Возвращает (домен, позиция конца вопроса) или null. */
+              private fun parseQuestion(dns: ByteArray): Pair<String, Int>? {
+                  if (dns.size < 17) return null
+                  var pos = 12
+                  val sb = StringBuilder()
+                  while (true) {
+                      if (pos >= dns.size) return null
+                      val len = dns[pos].toInt() and 0xFF
+                      if (len == 0) { pos++; break }
+                      if (len and 0xC0 != 0) return null // сжатие в вопросе не ожидается
+                      if (pos + 1 + len > dns.size) return null
+                      if (sb.isNotEmpty()) sb.append('.')
+                      sb.append(String(dns, pos + 1, len, Charsets.US_ASCII))
+                      pos += len + 1
+                  }
+                  val qEnd = pos + 4 // QTYPE + QCLASS
+                  if (qEnd > dns.size) return null
+                  return Pair(sb.toString().lowercase(), qEnd)
+              }
+
+              private fun nxdomain(dns: ByteArray, qEnd: Int): ByteArray {
+                  val r = dns.copyOf(qEnd)
+                  r[2] = 0x81.toByte() // QR=1, RD=1
+                  r[3] = 0x83.toByte() // RA=1, RCODE=3 (NXDOMAIN)
+                  r[4] = 0; r[5] = 1   // один вопрос
+                  for (i in 6..11) r[i] = 0
+                  return r
+              }
+
+              private fun forward(dns: ByteArray): ByteArray? {
+                  return try {
+                      DatagramSocket().use { s ->
+                          protect(s) // чтобы запрос не зациклился в туннеле
+                          s.soTimeout = 3000
+                          s.send(DatagramPacket(dns, dns.size, InetAddress.getByName(UPSTREAM_DNS), 53))
+                          val rb = ByteArray(4096)
+                          val rp = DatagramPacket(rb, rb.size)
+                          s.receive(rp)
+                          rb.copyOf(rp.length)
+                      }
+                  } catch (e: IOException) {
+                      null
+                  }
+              }
+
+              // ---------- утилиты ----------
+
+              private fun u16(b: ByteArray, i: Int) =
+                  ((b[i].toInt() and 0xFF) shl 8) or (b[i + 1].toInt() and 0xFF)
+
+              private fun put16(b: ByteArray, i: Int, v: Int) {
+                  b[i] = (v shr 8).toByte()
+                  b[i + 1] = v.toByte()
+              }
+
+              private fun checksum(b: ByteArray, off: Int, len: Int): Int {
+                  var sum = 0L
+                  var i = off
+                  while (i < off + len) {
+                      sum += ((b[i].toInt() and 0xFF) shl 8) or (b[i + 1].toInt() and 0xFF)
+                      i += 2
+                  }
+                  while (sum shr 16 != 0L) sum = (sum and 0xFFFF) + (sum shr 16)
+                  return sum.inv().toInt() and 0xFFFF
+              }
+          }
+          EOF
+          mkdir -p app/src/main/assets
+          cat > app/src/main/assets/blocklist.txt <<'EOF'
+          # Блокируются домен и все его поддомены
+          # Google / AdMob
+          doubleclick.net
+          googleadservices.com
+          googlesyndication.com
+          admob.com
+          # Unity Ads
+          unityads.unity3d.com
+          auction.unityads.unity3d.com
+          adserver.unityads.unity3d.com
+          # AppLovin
+          applovin.com
+          applvn.com
+          # ironSource
+          ironsrc.com
+          supersonicads.com
+          # Vungle / Liftoff
+          vungle.com
+          # AdColony
+          adcolony.com
+          # Chartboost
+          chartboost.com
+          # InMobi
+          inmobi.com
+          # Mintegral
+          mintegral.com
+          mtgglobals.com
+          # Pangle (TikTok)
+          pangleglobal.com
+          # Meta Audience Network
+          an.facebook.com
+          # StartApp
+          startappservice.com
+          # MoPub
+          mopub.com
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AdBlock-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
